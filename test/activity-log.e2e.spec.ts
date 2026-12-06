@@ -1,0 +1,978 @@
+import 'reflect-metadata';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { createSign, generateKeyPairSync, randomUUID } from 'node:crypto';
+import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { createServer as createNetServer } from 'node:net';
+import * as path from 'node:path';
+import { Controller, Module } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { CqrsModule, EventBus } from '@nestjs/cqrs';
+import { Payload } from '@nestjs/microservices';
+import * as amqp from 'amqplib';
+import { IsNotEmpty, IsString, IsUUID } from 'class-validator';
+import { createConnection, type Connection } from 'mongoose';
+import { DatabaseModule } from '@lib-infrastructure/database';
+import {
+  startMongoReplicaSet,
+  withDatabaseName,
+  type MongoReplicaSetHandle,
+} from '@lib-infrastructure/database/testing';
+import {
+  BaseEvent,
+  ConsumedEvent,
+  EventConsumeModule,
+  EventPublishModule,
+  IntegrationEvent,
+  resetDecoratedIntegrationEvents,
+  type ConsumedEnvelope,
+} from '@lib-infrastructure/events';
+import type { Page } from '@lib-infrastructure/pagination';
+import {
+  RabbitMQModule,
+  RabbitMQService,
+  startRabbitMQ,
+  type RmqEvent,
+} from '@lib-infrastructure/rabbitmq';
+import type { ActivityLogEntry } from '../src/domain/models/activity-log';
+
+const docker = (...args: string[]) =>
+  execFileSync('docker', args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 60_000,
+  }).trim();
+
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function freePort(): Promise<number> {
+  const server = createNetServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return port;
+}
+
+async function until<T>(
+  fn: () =>
+    | Promise<T | false | null | undefined>
+    | T
+    | false
+    | null
+    | undefined,
+  timeoutMs = 20_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await fn();
+    if (result) return result;
+    await delay(50);
+  }
+  throw new Error('Condition not reached before deadline');
+}
+
+function spawnNodeService(
+  entryPath: string,
+  env: Record<string, string>,
+): { proc: ChildProcess; logs: string[] } {
+  const logs: string[] = [];
+  const proc = spawn(process.execPath, [entryPath], {
+    env: { ...process.env, ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  proc.stdout?.on('data', (chunk) => logs.push(String(chunk)));
+  proc.stderr?.on('data', (chunk) => logs.push(String(chunk)));
+  return { proc, logs };
+}
+
+async function stopProcess(proc: ChildProcess | undefined): Promise<void> {
+  if (!proc || proc.exitCode !== null) return;
+  proc.kill('SIGTERM');
+  await Promise.race([
+    new Promise<void>((resolve) => proc.once('exit', () => resolve())),
+    delay(5_000),
+  ]);
+  if (proc.exitCode === null) {
+    proc.kill('SIGKILL');
+  }
+}
+
+/** Local RS256 OIDC/JWKS server so api-gateway runs real JwtAuthenticator verification. */
+async function startLocalJwksServer() {
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+  });
+  const kid = `al5-e2e-${randomUUID().slice(0, 8)}`;
+  const jwk = {
+    ...(publicKey.export({ format: 'jwk' }) as Record<string, unknown>),
+    kid,
+    use: 'sig',
+    alg: 'RS256',
+  };
+  const jwksPayload = JSON.stringify({ keys: [jwk] });
+  const server: HttpServer = createHttpServer((req, res) => {
+    const url = req.url ?? '';
+    if (url === '/realms/e2e/protocol/openid-connect/certs') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(jwksPayload);
+      return;
+    }
+    if (url === '/realms/e2e/protocol/openid-connect/token') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          access_token: 'local-service-token',
+          token_type: 'Bearer',
+          expires_in: 3600,
+        }),
+      );
+      return;
+    }
+    const userMatch = url.match(/^\/admin\/realms\/e2e\/users\/([^/?]+)$/);
+    if (userMatch) {
+      const id = decodeURIComponent(userMatch[1]);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id, username: id, enabled: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const issuer = `${baseUrl}/realms/e2e`;
+
+  const signToken = (sub: string) => {
+    const now = Math.floor(Date.now() / 1000);
+    const header = Buffer.from(
+      JSON.stringify({ alg: 'RS256', typ: 'JWT', kid }),
+    ).toString('base64url');
+    const payload = Buffer.from(
+      JSON.stringify({
+        iss: issuer,
+        aud: 'w-identity',
+        sub,
+        typ: 'Bearer',
+        iat: now,
+        exp: now + 3600,
+      }),
+    ).toString('base64url');
+    const signer = createSign('RSA-SHA256');
+    signer.update(`${header}.${payload}`);
+    const signature = signer.sign(privateKey).toString('base64url');
+    return `${header}.${payload}.${signature}`;
+  };
+
+  const close = () =>
+    new Promise<void>((resolve) => server.close(() => resolve()));
+
+  return { baseUrl, issuer, signToken, close };
+}
+
+class ConsumedTaskCompletedData {
+  @IsUUID('4')
+  taskId!: string;
+
+  @IsUUID('4')
+  projectId!: string;
+}
+
+class FollowUpNotifiedData {
+  @IsUUID('4')
+  taskId!: string;
+
+  @IsUUID('4')
+  projectId!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  summary!: string;
+}
+
+describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & authorization)', () => {
+  const savedEnv = { ...process.env };
+  const workspaceApps = path.resolve(__dirname, '../..');
+  const gatewayRequire = createRequire(
+    path.join(workspaceApps, 'api-gateway/package.json'),
+  );
+  const tag = `al5-${randomUUID().slice(0, 8)}`;
+  const exchange = 'pm.events';
+  const activityQueue = `w-activity-log.${tag}`;
+  const activityCollection = `activity_logs_${tag}`;
+  const usersCollection = `users_${tag}`;
+
+  const adminId = randomUUID();
+  const managerId = randomUUID();
+  const memberId = randomUUID();
+  const outsiderId = randomUUID();
+
+  let mongoHandle: MongoReplicaSetHandle | undefined;
+  let rabbitContainer: string | undefined;
+  let mongoUri: string;
+  let rabbitUri: string;
+  let amqpConn: amqp.ChannelModel | undefined;
+  let amqpChannel: amqp.Channel | undefined;
+  let mongoConn: Connection | undefined;
+
+  let jwks: Awaited<ReturnType<typeof startLocalJwksServer>> | undefined;
+  let discoveryProc: ChildProcess | undefined;
+  let authzProc: ChildProcess | undefined;
+  let resourceProc: ChildProcess | undefined;
+  let activityProc: ChildProcess | undefined;
+  let gatewayRuntime: any;
+  let gatewayHttp: any;
+
+  const tokens: Record<'admin' | 'manager' | 'member' | 'outsider', string> = {
+    admin: '',
+    manager: '',
+    member: '',
+    outsider: '',
+  };
+
+  async function httpRequest<T = any>(
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+    url: string,
+    actor: keyof typeof tokens,
+    payload?: unknown,
+  ): Promise<{ statusCode: number; body: T }> {
+    const res = await gatewayHttp.inject({
+      method,
+      url,
+      headers: {
+        authorization: `Bearer ${tokens[actor]}`,
+        'x-request-id': randomUUID(),
+      },
+      ...(payload === undefined ? {} : { payload }),
+    });
+    const body = res.statusCode === 204 || !res.body ? undefined : res.json();
+    return { statusCode: res.statusCode, body };
+  }
+
+  beforeAll(async () => {
+    const session = process.env.AO_SESSION_ID ?? `local-al5-${process.pid}`;
+    mongoHandle = await startMongoReplicaSet({ label: session });
+    mongoUri = withDatabaseName(mongoHandle.uri, 'activity_log_e2e');
+
+    rabbitContainer = docker(
+      'run',
+      '--detach',
+      '--rm',
+      '--name',
+      `${session}-al5-rmq-${randomUUID().slice(0, 8)}`,
+      '--label',
+      `ao.session=${session}`,
+      '--publish',
+      '127.0.0.1::5672',
+      'rabbitmq:3.13-management',
+    );
+    const rabbitPort = docker('port', rabbitContainer, '5672/tcp')
+      .split(':')
+      .at(-1);
+    rabbitUri = `amqp://127.0.0.1:${rabbitPort}`;
+
+    const deadline = Date.now() + 90_000;
+    while (true) {
+      try {
+        const conn = await amqp.connect(rabbitUri, { timeout: 2000 });
+        await conn.close();
+        break;
+      } catch (error) {
+        if (Date.now() >= deadline) {
+          throw new Error(`RabbitMQ did not become ready: ${error}`);
+        }
+        await delay(500);
+      }
+    }
+
+    amqpConn = await amqp.connect(rabbitUri);
+    amqpConn.on('error', () => undefined);
+    amqpChannel = await amqpConn.createChannel();
+    amqpChannel.on('error', () => undefined);
+    await amqpChannel.assertExchange(exchange, 'topic', { durable: true });
+
+    mongoConn = await createConnection(mongoUri).asPromise();
+
+    jwks = await startLocalJwksServer();
+    tokens.admin = jwks.signToken(adminId);
+    tokens.manager = jwks.signToken(managerId);
+    tokens.member = jwks.signToken(memberId);
+    tokens.outsider = jwks.signToken(outsiderId);
+
+    const discoveryPort = await freePort();
+    const authzPort = await freePort();
+    const authzHealthPort = await freePort();
+    const resourcePort = await freePort();
+    const resourceHealthPort = await freePort();
+    const activityPort = await freePort();
+    const activityHealthPort = await freePort();
+    const registryUrl = `http://127.0.0.1:${discoveryPort}`;
+
+    // 1. Real service-discovery
+    discoveryProc = spawnNodeService(
+      path.join(workspaceApps, 'service-discovery/dist/main.js'),
+      {
+        PORT: String(discoveryPort),
+        REGISTRY_LEASE_TTL_MS: '30000',
+      },
+    ).proc;
+    await until(async () => {
+      try {
+        return (await fetch(`${registryUrl}/health`)).ok;
+      } catch {
+        return false;
+      }
+    }, 20_000);
+
+    // 2. Real w-authorization (with BOOTSTRAP_ADMIN_USER_ID = adminId)
+    authzProc = spawnNodeService(
+      path.join(workspaceApps, 'w-authorization/dist/main.js'),
+      {
+        PORT: String(authzPort),
+        AUTHORIZATION_HOST: '127.0.0.1',
+        HEALTH_PORT: String(authzHealthPort),
+        SERVICE_NAME: 'w-authorization',
+        SERVICE_ADVERTISE_HOST: '127.0.0.1',
+        REGISTRY_URL: registryUrl,
+        MONGODB_URI: mongoUri,
+        KEYCLOAK_URL: jwks.baseUrl,
+        KEYCLOAK_REALM: 'e2e',
+        KEYCLOAK_CLIENT_ID: 'identity-service',
+        KEYCLOAK_CLIENT_SECRET: 'local-e2e-secret',
+        KEYCLOAK_ISSUER: jwks.issuer,
+        BOOTSTRAP_ADMIN_USER_ID: adminId,
+      },
+    ).proc;
+
+    // 3. Real w-activity-log
+    activityProc = spawnNodeService(
+      path.join(workspaceApps, 'w-activity-log/dist/main.js'),
+      {
+        PORT: String(activityPort),
+        ACTIVITY_LOG_HOST: '127.0.0.1',
+        HEALTH_PORT: String(activityHealthPort),
+        SERVICE_NAME: 'w-activity-log',
+        SERVICE_ADVERTISE_HOST: '127.0.0.1',
+        REGISTRY_URL: registryUrl,
+        MONGODB_URI: mongoUri,
+        RABBITMQ_URI: rabbitUri,
+        RABBITMQ_QUEUE: activityQueue,
+        RABBITMQ_EXCHANGE: exchange,
+        RABBITMQ_RETRY_DELAYS_MS: '200,400',
+        ACTIVITY_COLLECTION: activityCollection,
+        USERS_COLLECTION: usersCollection,
+        USERS_ID_FIELD: 'keycloakUserId',
+      },
+    ).proc;
+
+    // 4. Real w-resource-management
+    resourceProc = spawnNodeService(
+      path.join(workspaceApps, 'w-resource-management/dist/main.js'),
+      {
+        PORT: String(resourcePort),
+        RESOURCE_HOST: '127.0.0.1',
+        HEALTH_PORT: String(resourceHealthPort),
+        SERVICE_NAME: 'w-resource-management',
+        SERVICE_ADVERTISE_HOST: '127.0.0.1',
+        REGISTRY_URL: registryUrl,
+        MONGODB_URI: mongoUri,
+        RABBITMQ_URI: rabbitUri,
+        RABBITMQ_EXCHANGE: exchange,
+        KEYCLOAK_ISSUER: jwks.issuer,
+      },
+    ).proc;
+
+    // Wait for all 3 workers to be ready & registered in service-discovery
+    await until(async () => {
+      try {
+        const [zReady, rReady, aReady, regRes] = await Promise.all([
+          fetch(`http://127.0.0.1:${authzHealthPort}/health/ready`),
+          fetch(`http://127.0.0.1:${resourceHealthPort}/health/ready`),
+          fetch(`http://127.0.0.1:${activityHealthPort}/health/ready`),
+          fetch(`${registryUrl}/v1/snapshot`),
+        ]);
+        if (!zReady.ok || !rReady.ok || !aReady.ok || !regRes.ok) return false;
+        const text = JSON.stringify(await regRes.json());
+        return (
+          text.includes('w-authorization') &&
+          text.includes('w-activity-log') &&
+          text.includes('w-resource-management')
+        );
+      } catch {
+        return false;
+      }
+    }, 30_000);
+
+    // 5. Real api-gateway wired to real service-discovery + w-authorization + workers
+    const { buildGateway } = gatewayRequire('./dist/gateway/bootstrap.js');
+    const { createGatewayApp } = gatewayRequire('./dist/create-app.js');
+    gatewayRuntime = await buildGateway({
+      project: 'identity',
+      auth: { issuer: jwks.issuer, audience: 'w-identity' },
+      authz: { cacheTtlMs: 1, cacheMaxEntries: 100 },
+      specPath: path.join(workspaceApps, 'api-gateway/specs/identity/openapi.yml'),
+      specsDir: path.join(workspaceApps, 'api-gateway/specs'),
+      discovery: { url: registryUrl, pollIntervalMs: 100 },
+      rpcTimeoutMs: 10_000,
+      bodyLimit: 1_048_576,
+      failoverMaxAttempts: 1,
+      port: 0,
+    });
+    for (const op of [
+      'authorization.access.resolve',
+      'projects.activities.list',
+      'activity.list',
+    ]) {
+      await until(
+        async () => (await gatewayRuntime.discovery.resolve(op)).length === 1,
+        15_000,
+      );
+    }
+    gatewayHttp = await createGatewayApp(gatewayRuntime);
+    await gatewayHttp.init();
+  }, 120_000);
+
+  afterAll(async () => {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in savedEnv)) {
+        delete process.env[key];
+      }
+    }
+    Object.assign(process.env, savedEnv);
+    resetDecoratedIntegrationEvents();
+
+    if (gatewayHttp) await gatewayHttp.close().catch(() => undefined);
+    if (gatewayRuntime) {
+      gatewayRuntime.discovery?.close();
+      await gatewayRuntime.transport?.close().catch(() => undefined);
+    }
+    await Promise.all([
+      stopProcess(resourceProc),
+      stopProcess(activityProc),
+      stopProcess(authzProc),
+      stopProcess(discoveryProc),
+    ]);
+    await jwks?.close().catch(() => undefined);
+    await mongoConn?.close().catch(() => undefined);
+
+    try {
+      await Promise.race([
+        (async () => {
+          await amqpChannel?.deleteQueue(activityQueue).catch(() => undefined);
+          await amqpChannel
+            ?.deleteQueue(`${activityQueue}.dlq`)
+            .catch(() => undefined);
+          await amqpChannel
+            ?.deleteQueue(`${activityQueue}.retry.200ms`)
+            .catch(() => undefined);
+          await amqpChannel
+            ?.deleteQueue(`${activityQueue}.retry.400ms`)
+            .catch(() => undefined);
+          await amqpChannel
+            ?.deleteExchange(`${activityQueue}.dlx`)
+            .catch(() => undefined);
+          await amqpChannel?.deleteExchange(exchange).catch(() => undefined);
+          await amqpChannel?.close().catch(() => undefined);
+          await amqpConn?.close().catch(() => undefined);
+        })(),
+        delay(2000),
+      ]);
+    } finally {
+      if (mongoHandle) {
+        await mongoHandle.stop().catch(() => undefined);
+      }
+      if (rabbitContainer) {
+        try {
+          docker('rm', '--force', rabbitContainer);
+        } catch {
+          // already removed
+        }
+      }
+    }
+  }, 30_000);
+
+  it(
+    'passes all 6 plan E2E scenarios through real HTTP api-gateway with real JWT verification and w-authorization privacy enforcement',
+    async () => {
+      const activities = mongoConn!.db!.collection(activityCollection);
+      const users = mongoConn!.db!.collection(usersCollection);
+
+      // Seed users docs (displayName + username as w-identity AL2 persists)
+      await users.insertMany([
+        {
+          _id: randomUUID() as any,
+          keycloakUserId: memberId,
+          username: 'member.bob',
+          displayName: 'Bob Member',
+        },
+        {
+          _id: randomUUID() as any,
+          keycloakUserId: managerId,
+          username: 'alice.pm',
+          displayName: 'Alice Manager',
+        },
+      ]);
+
+      // Manual operator bindings on w-activity-log queue
+      await amqpChannel!.bindQueue(activityQueue, exchange, 'task.completed');
+      await amqpChannel!.bindQueue(activityQueue, exchange, 'audit.raw_ping');
+      await amqpChannel!.bindQueue(
+        activityQueue,
+        exchange,
+        'task.followup_notified',
+      );
+
+      // Scenario 5 helper: real @ConsumedEvent + Outbox follow-up publisher
+      resetDecoratedIntegrationEvents();
+
+      @IntegrationEvent({
+        type: 'task',
+        action: 'followup_notified',
+        version: 1,
+        data: FollowUpNotifiedData,
+        activity: (d) => ({
+          target: { type: 'task', id: d.taskId, label: d.summary },
+          scope: { projectId: d.projectId, label: 'Follow-up Scope' },
+        }),
+      })
+      class FollowUpNotifiedEvent extends BaseEvent<FollowUpNotifiedData> {}
+
+      const consumerServiceName = `w-followup-${tag}`;
+      const consumerQueue = `${consumerServiceName}.q`;
+
+      @Controller()
+      class FollowUpConsumer {
+        constructor(private readonly eventBus: EventBus) {}
+
+        @ConsumedEvent({
+          type: 'task',
+          action: 'completed',
+          version: 1,
+          data: ConsumedTaskCompletedData,
+        })
+        async onTaskCompleted(
+          @Payload() event: ConsumedEnvelope<ConsumedTaskCompletedData>,
+        ): Promise<void> {
+          this.eventBus.publish(
+            new FollowUpNotifiedEvent({
+              taskId: event.data.taskId,
+              projectId: event.data.projectId,
+              summary: 'Follow-up notification sent',
+            }),
+          );
+        }
+      }
+
+      process.env.SERVICE_NAME = consumerServiceName;
+
+      @Module({
+        imports: [
+          CqrsModule.forRoot(),
+          DatabaseModule.forRoot({ uri: mongoUri }),
+          RabbitMQModule.forRoot({
+            uri: rabbitUri,
+            queue: consumerQueue,
+            exchange,
+            retryDelaysMs: [200],
+            startupTimeoutMs: 5000,
+            timeoutMs: 3000,
+          }),
+          EventPublishModule.forRoot({
+            exchange,
+            relay: { intervalMs: 50, batchSize: 10, leaseMs: 5000 },
+          }),
+          EventPublishModule.forFeature([FollowUpNotifiedEvent]),
+          EventConsumeModule.forRoot(),
+        ],
+        controllers: [FollowUpConsumer],
+      })
+      class FollowUpApp {}
+
+      const followUpApp = await NestFactory.create(FollowUpApp, {
+        logger: false,
+        abortOnError: false,
+      });
+      await followUpApp.init();
+      await startRabbitMQ(followUpApp);
+      const followUpRabbit = followUpApp.get(RabbitMQService);
+
+      try {
+        // ===================================================================
+        // F2 HTTP check: admin cannot grant reserved activities:read-all to
+        // a new custom role or an existing non-admin role through api-gateway.
+        // ===================================================================
+        const createBadRole = await httpRequest('POST', '/roles', 'admin', {
+          key: 'leaky-role',
+          name: 'Leaky Role',
+          permissionKeys: ['activities:read-all'],
+        });
+        expect(createBadRole.statusCode).toBe(400);
+
+        const addBadPerm = await httpRequest(
+          'POST',
+          '/roles/member/permissions',
+          'admin',
+          { permissionKeys: ['activities:read-all'] },
+        );
+        expect(addBadPerm.statusCode).toBe(400);
+
+        // ===================================================================
+        // Scenario 1: Create Project A + Project B via HTTP api-gateway,
+        // add ordinary member to Project A, complete a task -> activity_logs
+        // has defined record with actor label from users + target/scope labels.
+        // ===================================================================
+        const projARes = await httpRequest('POST', '/projects', 'admin', {
+          key: 'AL5A',
+          name: 'Project Alpha',
+          managerId,
+        });
+        expect(projARes.statusCode).toBe(201);
+        const projectA = projARes.body;
+
+        const projBRes = await httpRequest('POST', '/projects', 'admin', {
+          key: 'AL5B',
+          name: 'Project Beta',
+          managerId: adminId,
+        });
+        expect(projBRes.statusCode).toBe(201);
+        const projectB = projBRes.body;
+
+        // Add ordinary member (memberId) to Project A ONLY
+        const addMemberRes = await httpRequest(
+          'POST',
+          `/projects/${projectA.id}/members`,
+          'manager',
+          { userId: memberId },
+        );
+        expect(addMemberRes.statusCode).toBe(201);
+
+        // Create and complete a task in Project A (by manager) and one in Project B (by admin)
+        const taskARes = await httpRequest(
+          'POST',
+          `/projects/${projectA.id}/tasks`,
+          'manager',
+          { title: 'Alpha Task 1', assigneeId: memberId },
+        );
+        expect(taskARes.statusCode).toBe(201);
+        const taskA = taskARes.body;
+
+        for (const status of ['in_progress', 'in_review', 'done']) {
+          const st = await httpRequest(
+            'POST',
+            `/tasks/${taskA.id}/status`,
+            'manager',
+            { status },
+          );
+          expect(st.statusCode).toBe(200);
+        }
+
+        const taskBRes = await httpRequest(
+          'POST',
+          `/projects/${projectB.id}/tasks`,
+          'admin',
+          { title: 'Beta Secret Task' },
+        );
+        expect(taskBRes.statusCode).toBe(201);
+        const taskB = taskBRes.body;
+        for (const status of ['in_progress', 'in_review', 'done']) {
+          const st = await httpRequest(
+            'POST',
+            `/tasks/${taskB.id}/status`,
+            'admin',
+            { status },
+          );
+          expect(st.statusCode).toBe(200);
+        }
+
+        const taskAActivity = await until(async () =>
+          activities.findOne({
+            type: 'task',
+            action: 'completed',
+            'target.id': taskA.id,
+          }),
+        );
+        expect(taskAActivity.kind).toBe('defined');
+        expect(taskAActivity.actor).toEqual({
+          type: 'user',
+          id: managerId,
+          label: 'Alice Manager',
+          username: 'alice.pm',
+        });
+        expect(taskAActivity.target).toEqual({
+          type: 'task',
+          id: taskA.id,
+          label: 'Alpha Task 1',
+        });
+        expect(taskAActivity.scope).toEqual({
+          projectId: projectA.id,
+          label: 'Project Alpha',
+        });
+        expect(Object.hasOwn(taskAActivity, 'data')).toBe(false);
+
+        // ===================================================================
+        // Scenario 5: Consumer-chain follow-up event preserves original actor.
+        // ===================================================================
+        const followUpA = await until(async () =>
+          activities.findOne({
+            type: 'task',
+            action: 'followup_notified',
+            'target.id': taskA.id,
+          }),
+        );
+        expect(followUpA.kind).toBe('defined');
+        expect(followUpA.causationId).toBe(taskAActivity._id);
+        expect(followUpA.correlationId).toBe(taskAActivity.correlationId);
+        expect(followUpA.actor).toEqual({
+          type: 'user',
+          id: managerId,
+          label: 'Alice Manager',
+          username: 'alice.pm',
+        });
+
+        // ===================================================================
+        // Scenario 3: Manually bound undefined event -> stored as undefined
+        // with raw data; admin-only via HTTP GET /activities.
+        // ===================================================================
+        const rawEventId = randomUUID();
+        const rawEvent: RmqEvent = {
+          id: rawEventId,
+          type: 'audit',
+          action: 'raw_ping',
+          version: 1,
+          source: 'w-external-tool',
+          occurredAt: new Date(Date.now() + 1000).toISOString(),
+          correlationId: `corr-${rawEventId}`,
+          actor: { type: 'system', id: 'w-external-tool' },
+          data: { detail: 'raw-unstructured-payload' },
+        };
+        await followUpRabbit.publishEvent(rawEvent, { exchange });
+
+        const rawDoc = await until(async () =>
+          activities.findOne({ _id: rawEventId as any }),
+        );
+        expect(rawDoc.kind).toBe('undefined');
+        expect(rawDoc.data).toEqual({ detail: 'raw-unstructured-payload' });
+
+        // Wait for Project B task completion activity as well
+        const taskBActivity = await until(async () =>
+          activities.findOne({
+            type: 'task',
+            action: 'completed',
+            'target.id': taskB.id,
+          }),
+        );
+
+        // ===================================================================
+        // Scenario 2 & F4 HTTP Privacy Matrix through real api-gateway:
+        // - Ordinary member sees Project A's defined activities (200)
+        // - Ordinary member denied on Project B (404)
+        // - Outsider denied on Project A (404)
+        // - Non-admin (member & manager) denied on GET /activities (403)
+        // - Admin sees BOTH defined and undefined on GET /activities (200)
+        // - Crafted query/cursor cannot switch project or weaken kind=defined
+        // ===================================================================
+        const memberProjectA = await httpRequest<Page<ActivityLogEntry>>(
+          'GET',
+          `/projects/${projectA.id}/activities`,
+          'member',
+        );
+        expect(memberProjectA.statusCode).toBe(200);
+        expect(
+          memberProjectA.body.items.some((i) => i.id === taskAActivity._id),
+        ).toBe(true);
+        expect(
+          memberProjectA.body.items.every(
+            (i) => i.kind === 'defined' && i.scope?.projectId === projectA.id,
+          ),
+        ).toBe(true);
+        expect(
+          memberProjectA.body.items.some((i) => i.id === rawEventId),
+        ).toBe(false);
+        expect(
+          memberProjectA.body.items.some((i) => i.id === taskBActivity._id),
+        ).toBe(false);
+
+        // Ordinary member denied on Project B (not a member)
+        const memberProjectB = await httpRequest(
+          'GET',
+          `/projects/${projectB.id}/activities`,
+          'member',
+        );
+        expect(memberProjectB.statusCode).toBe(404);
+
+        // Outsider denied on Project A
+        const outsiderProjectA = await httpRequest(
+          'GET',
+          `/projects/${projectA.id}/activities`,
+          'outsider',
+        );
+        expect(outsiderProjectA.statusCode).toBe(404);
+
+        // Non-admin (member AND manager) denied on global GET /activities (incl. kind=undefined)
+        expect(
+          (await httpRequest('GET', '/activities', 'member')).statusCode,
+        ).toBe(403);
+        expect(
+          (await httpRequest('GET', '/activities?kind=undefined', 'member'))
+            .statusCode,
+        ).toBe(403);
+        expect(
+          (await httpRequest('GET', '/activities', 'manager')).statusCode,
+        ).toBe(403);
+
+        // Admin sees defined + undefined on GET /activities
+        const adminGlobal = await httpRequest<Page<ActivityLogEntry>>(
+          'GET',
+          '/activities',
+          'admin',
+        );
+        expect(adminGlobal.statusCode).toBe(200);
+        expect(
+          adminGlobal.body.items.some((i) => i.id === taskAActivity._id),
+        ).toBe(true);
+        expect(
+          adminGlobal.body.items.some((i) => i.id === taskBActivity._id),
+        ).toBe(true);
+        expect(
+          adminGlobal.body.items.some((i) => i.id === rawEventId),
+        ).toBe(true);
+
+        // Crafted query param: ?kind=undefined on project route cannot weaken kind=defined (400)
+        const craftedKind = await httpRequest(
+          'GET',
+          `/projects/${projectA.id}/activities?kind=undefined`,
+          'member',
+        );
+        expect(craftedKind.statusCode).toBe(400);
+
+        // Crafted query param: ?projectId=<projectB> on Project A route cannot switch project
+        const craftedProject = await httpRequest<Page<ActivityLogEntry>>(
+          'GET',
+          `/projects/${projectA.id}/activities?projectId=${projectB.id}`,
+          'member',
+        );
+        if (craftedProject.statusCode === 200) {
+          expect(
+            craftedProject.body.items.every(
+              (i) => i.scope?.projectId === projectA.id,
+            ),
+          ).toBe(true);
+          expect(
+            craftedProject.body.items.some((i) => i.id === taskBActivity._id),
+          ).toBe(false);
+        } else {
+          expect(craftedProject.statusCode).toBe(400);
+        }
+
+        // Crafted cursor replay: cursor from Project B replayed on Project A -> 400 (via F5 fix, NOT 503!)
+        const adminProjectBPage = await httpRequest<Page<ActivityLogEntry>>(
+          'GET',
+          `/projects/${projectB.id}/activities?limit=1`,
+          'admin',
+        );
+        expect(adminProjectBPage.statusCode).toBe(200);
+        if (adminProjectBPage.body.pageInfo.nextCursor) {
+          const replayed = await httpRequest(
+            'GET',
+            `/projects/${projectA.id}/activities?limit=1&cursor=${encodeURIComponent(
+              adminProjectBPage.body.pageInfo.nextCursor,
+            )}`,
+            'member',
+          );
+          expect(replayed.statusCode).toBe(400);
+        }
+
+        // Also test F5 directly through HTTP project route: reversed from > to -> 400 (NOT 503)
+        const reversedDates = await httpRequest(
+          'GET',
+          `/projects/${projectA.id}/activities?from=2026-12-10T00:00:00.000Z&to=2026-12-01T00:00:00.000Z`,
+          'member',
+        );
+        expect(reversedDates.statusCode).toBe(400);
+
+        // ===================================================================
+        // Scenario 4: Duplicate delivery -> 1 row, 0 DLQ.
+        // ===================================================================
+        await followUpRabbit.publishEvent(rawEvent, { exchange });
+        await delay(250);
+        expect(
+          await activities.countDocuments({ _id: rawEventId as any }),
+        ).toBe(1);
+        expect(
+          await amqpChannel!.get(`${activityQueue}.dlq`, { noAck: true }),
+        ).toBe(false);
+
+        // ===================================================================
+        // Scenario 6: Stable keyset pagination over out-of-order occurredAt
+        // (and tie) through real HTTP GET /activities (no total).
+        // ===================================================================
+        const ooId1 = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
+        const ooId2a = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd2';
+        const ooId2b = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2';
+        const ooId3 = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd3';
+        const ooEvents: Array<[string, string]> = [
+          [ooId2a, '2026-12-01T10:02:00.000Z'],
+          [ooId1, '2026-12-01T10:01:00.000Z'],
+          [ooId3, '2026-12-01T10:03:00.000Z'],
+          [ooId2b, '2026-12-01T10:02:00.000Z'],
+        ];
+        for (const [id, occurredAt] of ooEvents) {
+          await followUpRabbit.publishEvent(
+            {
+              id,
+              type: 'audit',
+              action: 'raw_ping',
+              version: 1,
+              source: 'w-external-tool',
+              occurredAt,
+              correlationId: `corr-${id}`,
+              actor: { type: 'system', id: 'w-external-tool' },
+              data: { id },
+            },
+            { exchange },
+          );
+        }
+        await until(
+          async () =>
+            (await activities.countDocuments({
+              _id: { $in: [ooId1, ooId2a, ooId2b, ooId3] as any },
+            })) === 4,
+        );
+
+        const p1 = await httpRequest<Page<ActivityLogEntry>>(
+          'GET',
+          '/activities?from=2026-12-01T00:00:00.000Z&to=2026-12-01T23:59:59.999Z&limit=2',
+          'admin',
+        );
+        expect(p1.statusCode).toBe(200);
+        expect(Object.hasOwn(p1.body.pageInfo, 'total')).toBe(false);
+        expect(p1.body.items.map((i) => i.id)).toEqual([ooId3, ooId2b]);
+        expect(p1.body.pageInfo.hasNext).toBe(true);
+
+        const p2 = await httpRequest<Page<ActivityLogEntry>>(
+          'GET',
+          `/activities?from=2026-12-01T00:00:00.000Z&to=2026-12-01T23:59:59.999Z&limit=2&cursor=${encodeURIComponent(
+            p1.body.pageInfo.nextCursor!,
+          )}`,
+          'admin',
+        );
+        expect(p2.statusCode).toBe(200);
+        expect(p2.body.items.map((i) => i.id)).toEqual([ooId2a, ooId1]);
+        expect(p2.body.pageInfo.hasNext).toBe(false);
+      } finally {
+        await followUpApp.close();
+        await amqpChannel!.deleteQueue(consumerQueue).catch(() => undefined);
+        await amqpChannel!
+          .deleteQueue(`${consumerQueue}.dlq`)
+          .catch(() => undefined);
+        await amqpChannel!
+          .deleteQueue(`${consumerQueue}.retry.200ms`)
+          .catch(() => undefined);
+        await amqpChannel!
+          .deleteExchange(`${consumerQueue}.dlx`)
+          .catch(() => undefined);
+      }
+    },
+    90_000,
+  );
+});
