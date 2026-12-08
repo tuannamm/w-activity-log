@@ -199,6 +199,8 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
   const tag = `al5-${randomUUID().slice(0, 8)}`;
   const exchange = 'pm.events';
   const activityQueue = `w-activity-log.${tag}`;
+  const resourceQueue = `w-resource-management.${tag}`;
+  const approvalQueue = `w-manage-approval.${tag}`;
   const activityCollection = `activity_logs_${tag}`;
   const usersCollection = `users_${tag}`;
 
@@ -219,6 +221,7 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
   let discoveryProc: ChildProcess | undefined;
   let authzProc: ChildProcess | undefined;
   let resourceProc: ChildProcess | undefined;
+  let approvalProc: ChildProcess | undefined;
   let activityProc: ChildProcess | undefined;
   let gatewayRuntime: any;
   let gatewayHttp: any;
@@ -252,6 +255,15 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
   beforeAll(async () => {
     const session = process.env.AO_SESSION_ID ?? `local-al5-${process.pid}`;
     mongoHandle = await startMongoReplicaSet({ label: session });
+    try {
+      docker(
+        'rename',
+        mongoHandle.containerId,
+        `${session}-al5-mongo-${randomUUID().slice(0, 8)}`,
+      );
+    } catch {
+      // Keep original container name if rename is unavailable.
+    }
     mongoUri = withDatabaseName(mongoHandle.uri, 'activity_log_e2e');
 
     rabbitContainer = docker(
@@ -304,6 +316,8 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
     const authzHealthPort = await freePort();
     const resourcePort = await freePort();
     const resourceHealthPort = await freePort();
+    const approvalPort = await freePort();
+    const approvalHealthPort = await freePort();
     const activityPort = await freePort();
     const activityHealthPort = await freePort();
     const registryUrl = `http://127.0.0.1:${discoveryPort}`;
@@ -377,31 +391,59 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
         REGISTRY_URL: registryUrl,
         MONGODB_URI: mongoUri,
         RABBITMQ_URI: rabbitUri,
+        RABBITMQ_QUEUE: resourceQueue,
         RABBITMQ_EXCHANGE: exchange,
+        RABBITMQ_RETRY_DELAYS_MS: 'none',
+        USERS_COLLECTION: usersCollection,
+        USERS_ID_FIELD: 'keycloakUserId',
         KEYCLOAK_ISSUER: jwks.issuer,
       },
     ).proc;
 
-    // Wait for all 3 workers to be ready & registered in service-discovery
+    // 4b. Real w-manage-approval (handles task.review_requested -> approval_request.approved)
+    approvalProc = spawnNodeService(
+      path.join(workspaceApps, 'w-manage-approval/dist/main.js'),
+      {
+        PORT: String(approvalPort),
+        APPROVAL_HOST: '127.0.0.1',
+        HEALTH_PORT: String(approvalHealthPort),
+        SERVICE_NAME: 'w-manage-approval',
+        SERVICE_ADVERTISE_HOST: '127.0.0.1',
+        REGISTRY_URL: registryUrl,
+        MONGODB_URI: mongoUri,
+        RABBITMQ_URI: rabbitUri,
+        RABBITMQ_QUEUE: approvalQueue,
+        RABBITMQ_EXCHANGE: exchange,
+        RABBITMQ_RETRY_DELAYS_MS: 'none',
+      },
+    ).proc;
+
+    // Wait for all 4 workers to be ready & registered in service-discovery
     await until(async () => {
       try {
-        const [zReady, rReady, aReady, regRes] = await Promise.all([
+        const [zReady, rReady, pReady, aReady, regRes] = await Promise.all([
           fetch(`http://127.0.0.1:${authzHealthPort}/health/ready`),
           fetch(`http://127.0.0.1:${resourceHealthPort}/health/ready`),
+          fetch(`http://127.0.0.1:${approvalHealthPort}/health/ready`),
           fetch(`http://127.0.0.1:${activityHealthPort}/health/ready`),
           fetch(`${registryUrl}/v1/snapshot`),
         ]);
-        if (!zReady.ok || !rReady.ok || !aReady.ok || !regRes.ok) return false;
+        if (!zReady.ok || !rReady.ok || !pReady.ok || !aReady.ok || !regRes.ok)
+          return false;
         const text = JSON.stringify(await regRes.json());
         return (
           text.includes('w-authorization') &&
           text.includes('w-activity-log') &&
-          text.includes('w-resource-management')
+          text.includes('w-resource-management') &&
+          text.includes('w-manage-approval')
         );
       } catch {
         return false;
       }
     }, 30_000);
+
+    // Manual binding simulating RabbitMQ Management for approval worker (RM-D8).
+    await amqpChannel!.bindQueue(approvalQueue, exchange, 'task.review_requested');
 
     // 5. Real api-gateway wired to real service-discovery + w-authorization + workers
     const { buildGateway } = gatewayRequire('./dist/gateway/bootstrap.js');
@@ -448,6 +490,7 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
     }
     await Promise.all([
       stopProcess(resourceProc),
+      stopProcess(approvalProc),
       stopProcess(activityProc),
       stopProcess(authzProc),
       stopProcess(discoveryProc),
@@ -470,6 +513,20 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
             .catch(() => undefined);
           await amqpChannel
             ?.deleteExchange(`${activityQueue}.dlx`)
+            .catch(() => undefined);
+          await amqpChannel?.deleteQueue(resourceQueue).catch(() => undefined);
+          await amqpChannel
+            ?.deleteQueue(`${resourceQueue}.dlq`)
+            .catch(() => undefined);
+          await amqpChannel
+            ?.deleteExchange(`${resourceQueue}.dlx`)
+            .catch(() => undefined);
+          await amqpChannel?.deleteQueue(approvalQueue).catch(() => undefined);
+          await amqpChannel
+            ?.deleteQueue(`${approvalQueue}.dlq`)
+            .catch(() => undefined);
+          await amqpChannel
+            ?.deleteExchange(`${approvalQueue}.dlx`)
             .catch(() => undefined);
           await amqpChannel?.deleteExchange(exchange).catch(() => undefined);
           await amqpChannel?.close().catch(() => undefined);
@@ -656,7 +713,7 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
         expect(taskARes.statusCode).toBe(201);
         const taskA = taskARes.body;
 
-        for (const status of ['in_progress', 'in_review', 'done']) {
+        for (const status of ['in_progress', 'in_review']) {
           const st = await httpRequest(
             'POST',
             `/tasks/${taskA.id}/status`,
@@ -674,7 +731,7 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
         );
         expect(taskBRes.statusCode).toBe(201);
         const taskB = taskBRes.body;
-        for (const status of ['in_progress', 'in_review', 'done']) {
+        for (const status of ['in_progress', 'in_review']) {
           const st = await httpRequest(
             'POST',
             `/tasks/${taskB.id}/status`,

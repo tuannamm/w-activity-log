@@ -76,6 +76,7 @@
               "service-discovery",
               "w-authorization",
               "w-resource-management",
+              "w-manage-approval",
               "api-gateway"
             ],
             "target": "build"
