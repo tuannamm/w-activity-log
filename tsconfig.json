@@ -22,9 +22,6 @@
   },
   "references": [
     {
-      "path": "../lib-infrastructure/libs/events"
-    },
-    {
       "path": "../lib-infrastructure/libs/rabbitmq"
     },
     {
