@@ -254,12 +254,14 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
 
   beforeAll(async () => {
     const session = process.env.AO_SESSION_ID ?? `local-al5-${process.pid}`;
+    const containerPrefix =
+      process.env.TEST_CONTAINER_PREFIX?.trim() || session;
     mongoHandle = await startMongoReplicaSet({ label: session });
     try {
       docker(
         'rename',
         mongoHandle.containerId,
-        `${session}-al5-mongo-${randomUUID().slice(0, 8)}`,
+        `${containerPrefix}-al5-mongo-${randomUUID().slice(0, 8)}`,
       );
     } catch {
       // Keep original container name if rename is unavailable.
@@ -271,7 +273,7 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
       '--detach',
       '--rm',
       '--name',
-      `${session}-al5-rmq-${randomUUID().slice(0, 8)}`,
+      `${containerPrefix}-al5-rmq-${randomUUID().slice(0, 8)}`,
       '--label',
       `ao.session=${session}`,
       '--publish',
@@ -393,6 +395,7 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
         RABBITMQ_URI: rabbitUri,
         RABBITMQ_QUEUE: resourceQueue,
         RABBITMQ_EXCHANGE: exchange,
+        RABBITMQ_COMMAND_TARGETS: `w-manage-approval=${approvalQueue}`,
         RABBITMQ_RETRY_DELAYS_MS: 'none',
         USERS_COLLECTION: usersCollection,
         USERS_ID_FIELD: 'keycloakUserId',
@@ -400,7 +403,7 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
       },
     ).proc;
 
-    // 4b. Real w-manage-approval (handles task.review_requested -> approval_request.approved)
+    // 4b. Real w-manage-approval (consumes approval commands -> approval_request.approved)
     approvalProc = spawnNodeService(
       path.join(workspaceApps, 'w-manage-approval/dist/main.js'),
       {
@@ -442,9 +445,6 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
       }
     }, 30_000);
 
-    // Manual binding simulating RabbitMQ Management for approval worker (RM-D8).
-    await amqpChannel!.bindQueue(approvalQueue, exchange, 'task.review_requested');
-
     // 5. Real api-gateway wired to real service-discovery + w-authorization + workers
     const { buildGateway } = gatewayRequire('./dist/gateway/bootstrap.js');
     const { createGatewayApp } = gatewayRequire('./dist/create-app.js');
@@ -464,6 +464,7 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
       'authorization.access.resolve',
       'projects.activities.list',
       'activity.list',
+      'approval.inbox.list',
     ]) {
       await until(
         async () => (await gatewayRuntime.discovery.resolve(op)).length === 1,
@@ -1031,5 +1032,219 @@ describe('Activity Log E2E (6 plan scenarios + real HTTP api-gateway privacy & a
       }
     },
     90_000,
+  );
+
+  it(
+    'records timesheet.submitted, task.review_requested, and project.manager_changed in activity log while approval uses commands without manual approval bindings',
+    async () => {
+      const activities = mongoConn!.db!.collection(activityCollection);
+
+      // Catch-all binding on activityQueue only (approval uses direct commands, never bound to pm.events).
+      await amqpChannel!.bindQueue(activityQueue, exchange, '#');
+
+      // 1. timesheet.submitted
+      const tsRes = await httpRequest(
+        'POST',
+        '/me/timesheets/2026-11-30/submit',
+        'member',
+      );
+      expect(tsRes.statusCode).toBe(200);
+      expect(tsRes.body.status).toBe('submitted');
+      const submittedTs = tsRes.body;
+
+      const tsActivity = await until(async () =>
+        activities.findOne({
+          type: 'timesheet',
+          action: 'submitted',
+          'target.id': submittedTs.id,
+        }),
+      );
+      expect(tsActivity.kind).toBe('defined');
+      expect(tsActivity.actor).toEqual({
+        type: 'user',
+        id: memberId,
+        label: 'Bob Member',
+        username: 'member.bob',
+      });
+      expect(tsActivity.target).toEqual({
+        type: 'timesheet',
+        id: submittedTs.id,
+        label: 'Timesheet Bob Member tuần 2026-11-30',
+      });
+      expect(tsActivity.scope).toBeUndefined();
+      expect(Object.hasOwn(tsActivity, 'data')).toBe(false);
+
+      const adminTsActivities = await httpRequest<Page<ActivityLogEntry>>(
+        'GET',
+        '/activities?type=timesheet&action=submitted',
+        'admin',
+      );
+      expect(adminTsActivities.statusCode).toBe(200);
+      expect(
+        adminTsActivities.body.items.some((i) => i.id === tsActivity._id),
+      ).toBe(true);
+
+      // 2. task.review_requested
+      const projCRes = await httpRequest('POST', '/projects', 'admin', {
+        key: 'AL5C',
+        name: 'Project Gamma',
+        managerId,
+      });
+      expect(projCRes.statusCode).toBe(201);
+      const projectC = projCRes.body;
+
+      const addMemRes = await httpRequest(
+        'POST',
+        `/projects/${projectC.id}/members`,
+        'manager',
+        { userId: memberId },
+      );
+      expect(addMemRes.statusCode).toBe(201);
+
+      const taskCRes = await httpRequest(
+        'POST',
+        `/projects/${projectC.id}/tasks`,
+        'manager',
+        { title: 'Gamma Review Task', assigneeId: memberId },
+      );
+      expect(taskCRes.statusCode).toBe(201);
+      const taskC = taskCRes.body;
+
+      for (const status of ['in_progress', 'in_review']) {
+        const stRes = await httpRequest(
+          'POST',
+          `/tasks/${taskC.id}/status`,
+          'member',
+          { status },
+        );
+        expect(stRes.statusCode).toBe(200);
+      }
+
+      const reviewActivity = await until(async () =>
+        activities.findOne({
+          type: 'task',
+          action: 'review_requested',
+          'target.id': taskC.id,
+        }),
+      );
+      expect(reviewActivity.kind).toBe('defined');
+      expect(reviewActivity.actor).toEqual({
+        type: 'user',
+        id: memberId,
+        label: 'Bob Member',
+        username: 'member.bob',
+      });
+      expect(reviewActivity.target).toEqual({
+        type: 'task',
+        id: taskC.id,
+        label: 'Gamma Review Task',
+      });
+      expect(reviewActivity.scope).toEqual({
+        projectId: projectC.id,
+        label: 'Project Gamma',
+      });
+      expect(Object.hasOwn(reviewActivity, 'data')).toBe(false);
+
+      // Confirm approval.create_request command routed to w-manage-approval without manual bindings.
+      await until(async () => {
+        const inboxRes = await httpRequest<Page<{ subject?: { id?: string } }>>(
+          'GET',
+          '/approvals?subjectType=task',
+          'manager',
+        );
+        return (
+          inboxRes.statusCode === 200 &&
+          inboxRes.body.items.some((item) => item.subject?.id === taskC.id)
+        );
+      });
+
+      // 3. project.manager_changed
+      const mgrRes = await httpRequest(
+        'PUT',
+        `/projects/${projectC.id}/manager`,
+        'admin',
+        { userId: memberId },
+      );
+      expect(mgrRes.statusCode).toBe(200);
+
+      const managerChangedActivity = await until(async () =>
+        activities.findOne({
+          type: 'project',
+          action: 'manager_changed',
+          'target.id': projectC.id,
+        }),
+      );
+      expect(managerChangedActivity.kind).toBe('defined');
+      expect(managerChangedActivity.actor.type).toBe('user');
+      expect(managerChangedActivity.actor.id).toBe(adminId);
+      expect(managerChangedActivity.target).toEqual({
+        type: 'project',
+        id: projectC.id,
+        label: 'Project Gamma',
+      });
+      expect(managerChangedActivity.scope).toEqual({
+        projectId: projectC.id,
+        label: 'Project Gamma',
+      });
+      expect(Object.hasOwn(managerChangedActivity, 'data')).toBe(false);
+
+      // Confirm approval.reassign_approvers command updated approver to member without manual bindings.
+      await until(async () => {
+        const newPmInbox = await httpRequest<
+          Page<{ subject?: { id?: string } }>
+        >('GET', '/approvals?subjectType=task', 'member');
+        return (
+          newPmInbox.statusCode === 200 &&
+          newPmInbox.body.items.some((item) => item.subject?.id === taskC.id)
+        );
+      });
+      const oldPmInbox = await httpRequest<Page<{ subject?: { id?: string } }>>(
+        'GET',
+        '/approvals?subjectType=task',
+        'manager',
+      );
+      expect(
+        oldPmInbox.body.items.some((item) => item.subject?.id === taskC.id),
+      ).toBe(false);
+
+      const projectCActivities = await httpRequest<Page<ActivityLogEntry>>(
+        'GET',
+        `/projects/${projectC.id}/activities`,
+        'member',
+      );
+      expect(projectCActivities.statusCode).toBe(200);
+      expect(
+        projectCActivities.body.items.some((i) => i.id === reviewActivity._id),
+      ).toBe(true);
+      expect(
+        projectCActivities.body.items.some(
+          (i) => i.id === managerChangedActivity._id,
+        ),
+      ).toBe(true);
+
+      const adminAllActivities = await httpRequest<Page<ActivityLogEntry>>(
+        'GET',
+        '/activities?limit=50',
+        'admin',
+      );
+      expect(adminAllActivities.statusCode).toBe(200);
+      for (const id of [
+        tsActivity._id,
+        reviewActivity._id,
+        managerChangedActivity._id,
+      ]) {
+        expect(adminAllActivities.body.items.some((i) => i.id === id)).toBe(
+          true,
+        );
+      }
+
+      expect(
+        await amqpChannel!.get(`${activityQueue}.dlq`, { noAck: true }),
+      ).toBe(false);
+      expect(
+        await amqpChannel!.get(`${approvalQueue}.dlq`, { noAck: true }),
+      ).toBe(false);
+    },
+    60_000,
   );
 });
