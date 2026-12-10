@@ -10,6 +10,7 @@ import {
 } from '@lib-infrastructure/database';
 import { RabbitMQModule, RabbitMQService } from '@lib-infrastructure/rabbitmq';
 import { IngestActivityHandler } from './application/commands/ingest-activity.command';
+import { CountActivitiesByDayHandler } from './application/queries/count-activities-by-day.query';
 import { ListActivitiesHandler } from './application/queries/list-activities.query';
 import {
   resolveActivityLogConfig,
@@ -107,6 +108,7 @@ export class AppModule {
         },
         IngestActivityHandler,
         ListActivitiesHandler,
+        CountActivitiesByDayHandler,
       ],
     };
   }

@@ -32,7 +32,10 @@ import {
   IngestActivityCommand,
   IngestActivityHandler,
 } from '../src/application/commands/ingest-activity.command';
-import type { ActivityLogView } from '../src/domain/models/activity-log';
+import type {
+  ActivityDailyCountResult,
+  ActivityLogView,
+} from '../src/domain/models/activity-log';
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -107,6 +110,8 @@ describe('w-activity-log integration (real Mongo rs0 + RabbitMQ)', () => {
     delete process.env.ACTIVITY_COLLECTION;
     process.env.USERS_COLLECTION = usersCollection;
     process.env.USERS_ID_FIELD = 'keycloakUserId';
+    process.env.ACTIVITY_SYSTEM_CALLERS =
+      'system:w-dashboard,system:metrics-reader';
     process.env.SERVICE_DISCOVERY_DISABLED = 'true';
     process.env.HEALTH_PORT = String(await freePort());
 
@@ -600,5 +605,280 @@ describe('w-activity-log integration (real Mongo rs0 + RabbitMQ)', () => {
         cursor: p1.pageInfo.nextCursor!,
       }),
     ).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it('activity.countByDay enforces ACTIVITY_SYSTEM_CALLERS, counts defined events only, buckets by timeZone, and returns sparse ascending days', async () => {
+    await amqpChannel!.bindQueue(queue, exchange, 'task.completed');
+    await amqpChannel!.bindQueue(queue, exchange, 'system.ping');
+
+    const publishDefined = (id: string, occurredAt: string) =>
+      rabbit.publishEvent(
+        {
+          id,
+          type: 'task',
+          action: 'completed',
+          version: 1,
+          source: 'w-resource-management',
+          occurredAt,
+          correlationId: `corr-${id}`,
+          actor: { type: 'user', id: 'kc-alice' },
+          activity: {
+            target: { type: 'task', id: `t-${id}`, label: 'Task' },
+            scope: { projectId: 'proj-count', label: 'Core' },
+          },
+          data: {},
+        },
+        { exchange },
+      );
+
+    await publishDefined(randomUUID(), '2026-12-06T18:30:00.000Z'); // UTC Dec 6, HCM Dec 7
+    await publishDefined(randomUUID(), '2026-12-07T10:00:00.000Z'); // UTC Dec 7, HCM Dec 7
+    await publishDefined(randomUUID(), '2026-12-07T18:30:00.000Z'); // UTC Dec 7, HCM Dec 8
+    await rabbit.publishEvent(
+      {
+        id: randomUUID(),
+        type: 'system',
+        action: 'ping',
+        version: 1,
+        source: 'w-scheduler',
+        occurredAt: '2026-12-07T12:00:00.000Z',
+        correlationId: 'corr-undef',
+        actor: { type: 'system', id: 'w-scheduler' },
+        data: { ignore: true },
+      },
+      { exchange },
+    );
+
+    await until(async () => (await activities.countDocuments()) === 4);
+
+    await expect(
+      firstValueFrom(
+        rpcClient!.send('activity.countByDay', {
+          from: '2026-12-06',
+          to: '2026-12-08',
+        }),
+      ),
+    ).rejects.toMatchObject({ statusCode: 401, code: 'UNAUTHENTICATED' });
+
+    for (const unauthorizedSub of ['kc-alice', 'system:unlisted']) {
+      await expect(
+        firstValueFrom(
+          rpcClient!.send('activity.countByDay', {
+            from: '2026-12-06',
+            to: '2026-12-08',
+            user: {
+              sub: unauthorizedSub,
+              iss: 'http://localhost:8081/realms/pm',
+              permissions: ['activities:read-all'],
+            },
+          }),
+        ),
+      ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+    }
+
+    const countRpc = (payload: Record<string, unknown>) =>
+      firstValueFrom(
+        rpcClient!.send<ActivityDailyCountResult>('activity.countByDay', {
+          ...payload,
+          user: {
+            sub: 'system:w-dashboard',
+            iss: 'w-dashboard',
+            permissions: [],
+          },
+        }),
+      );
+
+    const utcRes = await countRpc({
+      from: '2026-12-06',
+      to: '2026-12-09',
+    });
+    expect(utcRes.items).toEqual([
+      { day: '2026-12-06', count: 1 },
+      { day: '2026-12-07', count: 2 },
+    ]);
+    expect(Number.isNaN(Date.parse(utcRes.asOf))).toBe(false);
+
+    const hcmRes = await countRpc({
+      from: '2026-12-06',
+      to: '2026-12-09',
+      timeZone: 'Asia/Ho_Chi_Minh',
+    });
+    expect(hcmRes.items).toEqual([
+      { day: '2026-12-07', count: 2 },
+      { day: '2026-12-08', count: 1 },
+    ]);
+
+    const hcmSingleDay = await countRpc({
+      from: '2026-12-07',
+      to: '2026-12-07',
+      timeZone: 'Asia/Ho_Chi_Minh',
+    });
+    expect(hcmSingleDay.items).toEqual([{ day: '2026-12-07', count: 2 }]);
+
+    await expect(
+      countRpc({ from: '2026-12-08', to: '2026-12-07' }),
+    ).rejects.toMatchObject({ statusCode: 400 });
+    await expect(
+      countRpc({ from: '2025-01-01', to: '2026-01-02' }),
+    ).rejects.toMatchObject({ statusCode: 400 });
+    await expect(
+      countRpc({
+        from: '2026-12-06',
+        to: '2026-12-07',
+        timeZone: 'Invalid/Zone',
+      }),
+    ).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it('enforces read-all vs read-defined vs none permissions on activity.list while preserving internal calls', async () => {
+    await amqpChannel!.bindQueue(queue, exchange, 'task.completed');
+    await amqpChannel!.bindQueue(queue, exchange, 'system.ping');
+
+    const definedNewerId = '22222222-2222-4222-8222-222222222202';
+    const definedOlderId = '22222222-2222-4222-8222-222222222201';
+    const undefinedId = '22222222-2222-4222-8222-222222222203';
+
+    await rabbit.publishEvent(
+      {
+        id: definedOlderId,
+        type: 'task',
+        action: 'completed',
+        version: 1,
+        source: 'w-resource-management',
+        occurredAt: '2026-12-06T08:00:00.000Z',
+        correlationId: 'perm-1',
+        actor: { type: 'user', id: 'kc-alice' },
+        activity: {
+          target: { type: 'task', id: 't-perm-1', label: 'Defined One' },
+          scope: { projectId: 'proj-perm-a', label: 'Perm A' },
+        },
+        data: {},
+      },
+      { exchange },
+    );
+    await rabbit.publishEvent(
+      {
+        id: definedNewerId,
+        type: 'task',
+        action: 'completed',
+        version: 1,
+        source: 'w-resource-management',
+        occurredAt: '2026-12-06T09:00:00.000Z',
+        correlationId: 'perm-2',
+        actor: { type: 'user', id: 'kc-alice' },
+        activity: {
+          target: { type: 'task', id: 't-perm-2', label: 'Defined Two' },
+          scope: { projectId: 'proj-perm-b', label: 'Perm B' },
+        },
+        data: {},
+      },
+      { exchange },
+    );
+    await rabbit.publishEvent(
+      {
+        id: undefinedId,
+        type: 'system',
+        action: 'ping',
+        version: 1,
+        source: 'w-scheduler',
+        occurredAt: '2026-12-06T10:00:00.000Z',
+        correlationId: 'perm-3',
+        actor: { type: 'system', id: 'w-scheduler' },
+        data: { rawSecret: true },
+      },
+      { exchange },
+    );
+
+    await until(async () => (await activities.countDocuments()) === 3);
+
+    const readAllUser = {
+      sub: 'u-admin',
+      iss: 'http://localhost:8081/realms/pm',
+      permissions: ['activities:read-all'],
+    };
+    const readUser = {
+      sub: 'u-senior',
+      iss: 'http://localhost:8081/realms/pm',
+      permissions: ['activities:read'],
+    };
+
+    const readAllDefault = await listRpc({ user: readAllUser });
+    expect(readAllDefault.items.map((i) => i.id)).toEqual([
+      undefinedId,
+      definedNewerId,
+      definedOlderId,
+    ]);
+
+    const readAllUndefined = await listRpc({
+      user: readAllUser,
+      kind: 'undefined',
+    });
+    expect(readAllUndefined.items.map((i) => i.id)).toEqual([undefinedId]);
+    expect(readAllUndefined.items[0]?.data).toEqual({ rawSecret: true });
+
+    const readPage1 = await listRpc({ user: readUser, limit: 1 });
+    expect(readPage1.items.map((i) => i.id)).toEqual([definedNewerId]);
+    expect(readPage1.items.every((i) => i.kind === 'defined')).toBe(true);
+    expect(readPage1.pageInfo.hasNext).toBe(true);
+
+    const readPage2 = await listRpc({
+      user: readUser,
+      limit: 1,
+      cursor: readPage1.pageInfo.nextCursor!,
+    });
+    expect(readPage2.items.map((i) => i.id)).toEqual([definedOlderId]);
+    expect(readPage2.items.every((i) => i.kind === 'defined')).toBe(true);
+    expect(readPage2.pageInfo.hasNext).toBe(false);
+
+    const readExplicitDefined = await listRpc({
+      user: readUser,
+      kind: 'defined',
+    });
+    expect(readExplicitDefined.items.map((i) => i.id)).toEqual([
+      definedNewerId,
+      definedOlderId,
+    ]);
+    expect(
+      readExplicitDefined.items.every((i) => !Object.hasOwn(i, 'data')),
+    ).toBe(true);
+
+    await expect(
+      listRpc({ user: readUser, kind: 'undefined' }),
+    ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+
+    const readAllCursorPage = await listRpc({ user: readAllUser, limit: 1 });
+    await expect(
+      listRpc({
+        user: readUser,
+        limit: 1,
+        cursor: readAllCursorPage.pageInfo.nextCursor!,
+      }),
+    ).rejects.toMatchObject({ statusCode: 400 });
+
+    for (const noPermUser of [
+      { sub: 'u-none', iss: 'http://localhost:8081/realms/pm', permissions: [] },
+      {
+        sub: 'u-other',
+        iss: 'http://localhost:8081/realms/pm',
+        permissions: ['users:read'],
+      },
+      { sub: 'u-omitted', iss: 'http://localhost:8081/realms/pm' },
+    ]) {
+      await expect(listRpc({ user: noPermUser })).rejects.toMatchObject({
+        statusCode: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+
+    await expect(listRpc({ user: {} })).rejects.toMatchObject({
+      statusCode: 401,
+      code: 'UNAUTHENTICATED',
+    });
+
+    const internalScoped = await listRpc({
+      projectId: 'proj-perm-a',
+      kind: 'defined',
+    });
+    expect(internalScoped.items.map((i) => i.id)).toEqual([definedOlderId]);
   });
 });

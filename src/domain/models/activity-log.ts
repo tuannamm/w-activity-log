@@ -88,6 +88,57 @@ export interface ActivityLogView {
   data?: unknown;
 }
 
+export interface ActivityDailyCount {
+  readonly day: string;
+  readonly count: number;
+}
+
+export interface ActivityDailyCountResult {
+  readonly items: ActivityDailyCount[];
+  readonly asOf: string;
+}
+
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function isDateOnlyFilter(value: string): boolean {
+  return DATE_ONLY_RE.test(value);
+}
+
+export function parseActivityDateBoundary(
+  value: string,
+  endOfDay: boolean,
+): Date | null {
+  const isDateOnly = DATE_ONLY_RE.test(value);
+  const iso = isDateOnly
+    ? `${value}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}Z`
+    : value;
+  const parsed = new Date(iso);
+  if (
+    Number.isNaN(parsed.getTime()) ||
+    (isDateOnly && parsed.toISOString().slice(0, 10) !== value)
+  ) {
+    return null;
+  }
+  return parsed;
+}
+
+export function isValidTimeZone(value: string): boolean {
+  if (
+    typeof value !== 'string' ||
+    value.trim() !== value ||
+    value.length === 0 ||
+    value.length > 100
+  ) {
+    return false;
+  }
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function toActivityLogView(entry: ActivityLogEntry): ActivityLogView {
   const state = entry.snapshot();
   return {

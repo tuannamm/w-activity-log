@@ -1,4 +1,7 @@
-export type ApplicationErrorCode = 'VALIDATION_ERROR' | 'DEPENDENCY_UNAVAILABLE';
+export type ApplicationErrorCode =
+  | 'VALIDATION_ERROR'
+  | 'FORBIDDEN'
+  | 'DEPENDENCY_UNAVAILABLE';
 
 export class ApplicationError extends Error {
   constructor(

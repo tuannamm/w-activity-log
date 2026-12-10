@@ -11,6 +11,7 @@ import {
 
 const STATUS: Record<ApplicationErrorCode, number> = {
   VALIDATION_ERROR: 400,
+  FORBIDDEN: 403,
   DEPENDENCY_UNAVAILABLE: 503,
 };
 

@@ -28,6 +28,7 @@ describe('IngestActivityHandler', () => {
     const repo: jest.Mocked<ActivityLogRepositoryPort> = {
       insertIfAbsent: jest.fn().mockResolvedValue(true),
       list: jest.fn(),
+      countByDay: jest.fn(),
     };
     const users: jest.Mocked<UserDirectoryReaderPort> = {
       findById: jest
@@ -54,6 +55,7 @@ describe('IngestActivityHandler', () => {
     const repo: jest.Mocked<ActivityLogRepositoryPort> = {
       insertIfAbsent: jest.fn().mockResolvedValue(true),
       list: jest.fn(),
+      countByDay: jest.fn(),
     };
     const users: jest.Mocked<UserDirectoryReaderPort> = {
       findById: jest.fn().mockResolvedValue(null),
@@ -75,6 +77,7 @@ describe('IngestActivityHandler', () => {
     const repo: jest.Mocked<ActivityLogRepositoryPort> = {
       insertIfAbsent: jest.fn().mockResolvedValue(true),
       list: jest.fn(),
+      countByDay: jest.fn(),
     };
     const users: jest.Mocked<UserDirectoryReaderPort> = {
       findById: jest.fn(),
@@ -100,6 +103,7 @@ describe('IngestActivityHandler', () => {
     const repo: jest.Mocked<ActivityLogRepositoryPort> = {
       insertIfAbsent: jest.fn().mockResolvedValue(false),
       list: jest.fn(),
+      countByDay: jest.fn(),
     };
     const users: jest.Mocked<UserDirectoryReaderPort> = {
       findById: jest.fn().mockResolvedValue(null),
