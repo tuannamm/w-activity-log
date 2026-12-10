@@ -1,6 +1,9 @@
 import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import {
@@ -24,7 +27,12 @@ import {
   type RmqEvent,
 } from '@lib-infrastructure/rabbitmq';
 import { AppModule } from '../src/app.module';
-import type { ActivityLogEntry } from '../src/domain/models/activity-log';
+import { ACTIVITY_LOG_CONFIG } from '../src/bootstrap/tokens';
+import {
+  IngestActivityCommand,
+  IngestActivityHandler,
+} from '../src/application/commands/ingest-activity.command';
+import type { ActivityLogView } from '../src/domain/models/activity-log';
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -38,11 +46,7 @@ async function freePort(): Promise<number> {
 
 async function until<T>(
   fn: () =>
-    | Promise<T | false | null | undefined>
-    | T
-    | false
-    | null
-    | undefined,
+    Promise<T | false | null | undefined> | T | false | null | undefined,
   timeoutMs = 15_000,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -75,7 +79,7 @@ describe('w-activity-log integration (real Mongo rs0 + RabbitMQ)', () => {
 
   const listRpc = (payload: Record<string, unknown> = {}) =>
     firstValueFrom(
-      rpcClient!.send<Page<ActivityLogEntry>>('activity.list', payload),
+      rpcClient!.send<Page<ActivityLogView>>('activity.list', payload),
     );
 
   beforeAll(async () => {
@@ -100,16 +104,28 @@ describe('w-activity-log integration (real Mongo rs0 + RabbitMQ)', () => {
     process.env.RABBITMQ_DLX = dlx;
     process.env.RABBITMQ_DLQ = dlq;
     process.env.RABBITMQ_RETRY_DELAYS_MS = '200,400';
-    process.env.ACTIVITY_COLLECTION = activityCollection;
+    delete process.env.ACTIVITY_COLLECTION;
     process.env.USERS_COLLECTION = usersCollection;
     process.env.USERS_ID_FIELD = 'keycloakUserId';
     process.env.SERVICE_DISCOVERY_DISABLED = 'true';
     process.env.HEALTH_PORT = String(await freePort());
 
-    app = await NestFactory.create(AppModule, {
-      logger: false,
-      abortOnError: false,
-    });
+    const envDir = mkdtempSync(join(tmpdir(), 'activity-env-'));
+    writeFileSync(
+      join(envDir, '.env'),
+      `ACTIVITY_COLLECTION=${activityCollection}\n`,
+    );
+    const cwd = jest.spyOn(process, 'cwd').mockReturnValue(envDir);
+    try {
+      const module = await AppModule.forRoot();
+      app = await NestFactory.create(module, {
+        logger: false,
+        abortOnError: false,
+      });
+    } finally {
+      cwd.mockRestore();
+      rmSync(envDir, { recursive: true, force: true });
+    }
     const tcpMs = app.connectMicroservice<MicroserviceOptions>({
       transport: Transport.TCP,
       options: { host: '127.0.0.1', port: 0 },
@@ -167,6 +183,49 @@ describe('w-activity-log integration (real Mongo rs0 + RabbitMQ)', () => {
 
   beforeEach(async () => {
     await activities.deleteMany({});
+  });
+
+  it('reads and writes the collection configured only in .env', async () => {
+    expect(app!.get(ACTIVITY_LOG_CONFIG).activityCollection).toBe(
+      activityCollection,
+    );
+    const readId = randomUUID();
+    await activities.insertOne({
+      _id: readId as any,
+      kind: 'undefined',
+      type: 'check',
+      action: 'existing',
+      version: 1,
+      source: 'test',
+      occurredAt: new Date(),
+      receivedAt: new Date(),
+      correlationId: 'read',
+      actor: { type: 'system', id: 'test', label: 'test' },
+      data: { existing: true },
+    });
+    expect((await listRpc()).items.map((item) => item.id)).toContain(readId);
+
+    const writeId = randomUUID();
+    await app!.get(IngestActivityHandler).execute(
+      new IngestActivityCommand({
+        id: writeId,
+        type: 'check',
+        action: 'created',
+        version: 1,
+        source: 'test',
+        occurredAt: new Date().toISOString(),
+        correlationId: 'write',
+        actor: { type: 'system', id: 'test' },
+        data: { created: true },
+      }),
+    );
+    expect(await activities.findOne({ _id: writeId as any })).toMatchObject({
+      data: { created: true },
+    });
+    const fallback = app!
+      .get<Connection>(getDatabaseConnectionToken())
+      .db!.collection('activity_logs');
+    expect(await fallback.findOne({ _id: writeId as any })).toBeNull();
   });
 
   it('creates all 6 plan indexes and does not auto-bind @AnyEvent queue', async () => {
@@ -424,16 +483,28 @@ describe('w-activity-log integration (real Mongo rs0 + RabbitMQ)', () => {
     }
     await until(async () => (await activities.countDocuments()) === 3);
 
-    expect((await listRpc({ projectId: 'proj-a' })).items.map((i) => i.id)).toEqual([id1]);
-    expect((await listRpc({ actorId: 'kc-bob' })).items.map((i) => i.id)).toEqual([id2]);
     expect(
-      (await listRpc({ targetType: 'task', targetId: 't-beta' })).items.map((i) => i.id),
+      (await listRpc({ projectId: 'proj-a' })).items.map((i) => i.id),
+    ).toEqual([id1]);
+    expect(
+      (await listRpc({ actorId: 'kc-bob' })).items.map((i) => i.id),
     ).toEqual([id2]);
     expect(
-      (await listRpc({ type: 'system', action: 'ping' })).items.map((i) => i.id),
+      (await listRpc({ targetType: 'task', targetId: 't-beta' })).items.map(
+        (i) => i.id,
+      ),
+    ).toEqual([id2]);
+    expect(
+      (await listRpc({ type: 'system', action: 'ping' })).items.map(
+        (i) => i.id,
+      ),
     ).toEqual([id3]);
-    expect((await listRpc({ kind: 'defined' })).items.map((i) => i.id)).toEqual([id2, id1]);
-    expect((await listRpc({ kind: 'undefined' })).items.map((i) => i.id)).toEqual([id3]);
+    expect((await listRpc({ kind: 'defined' })).items.map((i) => i.id)).toEqual(
+      [id2, id1],
+    );
+    expect(
+      (await listRpc({ kind: 'undefined' })).items.map((i) => i.id),
+    ).toEqual([id3]);
     expect(
       (
         await listRpc({

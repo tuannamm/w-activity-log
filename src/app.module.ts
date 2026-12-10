@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Module, type DynamicModule } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { CqrsModule } from '@nestjs/cqrs';
 import { HealthModule, ServiceDiscoveryModule } from '@lib-infrastructure/core';
@@ -20,6 +20,7 @@ import {
   ACTIVITY_LOG_REPOSITORY,
   USER_DIRECTORY_READER,
 } from './bootstrap/tokens';
+import { ActivityLogStorage } from './infrastructure/persistence/mongoose/activity-log-persistence.entity';
 import { MongoActivityLogRepository } from './infrastructure/persistence/mongoose/activity-log.repository';
 import { MongoUserDirectoryReader } from './infrastructure/persistence/mongoose/user-directory.reader';
 import { ActivityPresentationModule } from './presentation/tcp/activity-presentation.module';
@@ -36,70 +37,77 @@ const rabbitMQ = RabbitMQModule.forRootAsync({
   },
 });
 
-@Module({
-  imports: [
-    CqrsModule.forRoot(),
-    ConfigModule.forRoot({
+@Module({})
+export class AppModule {
+  static async forRoot(): Promise<DynamicModule> {
+    const configModule = await ConfigModule.forRoot({
       isGlobal: true,
       cache: true,
-    }),
-    DatabaseModule,
-    rabbitMQ,
-    ServiceDiscoveryModule.forRoot(),
-    ActivityPresentationModule,
-    HealthModule.forRootAsync({
-      imports: [DatabaseModule, rabbitMQ],
-      inject: [getDatabaseConnectionToken(), RabbitMQService],
-      useFactory: (
-        connection: DatabaseConnection,
-        rabbit: RabbitMQService,
-      ) => ({
-        indicators: [
-          createDatabaseIndicator(connection),
+    });
+    const config = resolveActivityLogConfig(process.env);
+    return {
+      module: AppModule,
+      imports: [
+        CqrsModule.forRoot(),
+        configModule,
+        DatabaseModule,
+        DatabaseModule.forFeature([
           {
-            name: 'rabbitmq',
-            probes: ['ready'],
-            check: async () => ({ status: rabbit.isReady ? 'up' : 'down' }),
+            repository: ActivityLogStorage,
+            collection: config.activityCollection,
           },
-        ],
-      }),
-    }),
-  ],
-  providers: [
-    {
-      provide: ACTIVITY_LOG_CONFIG,
-      useFactory: () => resolveActivityLogConfig(process.env),
-    },
-    {
-      provide: ACTIVITY_LOG_REPOSITORY,
-      inject: [getDatabaseConnectionToken(), ACTIVITY_LOG_CONFIG],
-      useFactory: async (
-        connection: DatabaseConnection,
-        config: ActivityLogConfig,
-      ) => {
-        const repository = new MongoActivityLogRepository(
-          connection,
-          config.activityCollection,
-        );
-        await repository.ensureIndexes();
-        return repository;
-      },
-    },
-    {
-      provide: USER_DIRECTORY_READER,
-      inject: [getDatabaseConnectionToken(), ACTIVITY_LOG_CONFIG],
-      useFactory: (
-        connection: DatabaseConnection,
-        config: ActivityLogConfig,
-      ) =>
-        new MongoUserDirectoryReader(
-          connection,
-          config.usersCollection,
-          config.usersIdField,
-        ),
-    },
-    IngestActivityHandler,
-    ListActivitiesHandler,
-  ],
-})
-export class AppModule {}
+        ]),
+        rabbitMQ,
+        ServiceDiscoveryModule.forRoot(),
+        ActivityPresentationModule,
+        HealthModule.forRootAsync({
+          imports: [DatabaseModule, rabbitMQ],
+          inject: [getDatabaseConnectionToken(), RabbitMQService],
+          useFactory: (
+            connection: DatabaseConnection,
+            rabbit: RabbitMQService,
+          ) => ({
+            indicators: [
+              createDatabaseIndicator(connection),
+              {
+                name: 'rabbitmq',
+                probes: ['ready'],
+                check: async () => ({ status: rabbit.isReady ? 'up' : 'down' }),
+              },
+            ],
+          }),
+        }),
+      ],
+      providers: [
+        {
+          provide: ACTIVITY_LOG_CONFIG,
+          useValue: config,
+        },
+        {
+          provide: ACTIVITY_LOG_REPOSITORY,
+          inject: [ActivityLogStorage],
+          useFactory: async (storage: ActivityLogStorage) => {
+            await storage.onModuleInit();
+            await storage.ensureIndexes();
+            return new MongoActivityLogRepository(storage);
+          },
+        },
+        {
+          provide: USER_DIRECTORY_READER,
+          inject: [getDatabaseConnectionToken(), ACTIVITY_LOG_CONFIG],
+          useFactory: (
+            connection: DatabaseConnection,
+            config: ActivityLogConfig,
+          ) =>
+            new MongoUserDirectoryReader(
+              connection,
+              config.usersCollection,
+              config.usersIdField,
+            ),
+        },
+        IngestActivityHandler,
+        ListActivitiesHandler,
+      ],
+    };
+  }
+}

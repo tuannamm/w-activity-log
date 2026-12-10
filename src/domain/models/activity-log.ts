@@ -18,8 +18,8 @@ export interface ActivityScope {
   label: string;
 }
 
-export interface ActivityLogRecord {
-  _id: string;
+export interface ActivityLogState {
+  id: string;
   kind: ActivityKind;
   type: string;
   action: string;
@@ -35,7 +35,43 @@ export interface ActivityLogRecord {
   data?: unknown;
 }
 
-export interface ActivityLogEntry {
+function copyValue(value: unknown): unknown {
+  if (value instanceof Date) return new Date(value);
+  if (Array.isArray(value)) return value.map(copyValue);
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    Object.getPrototypeOf(value) === Object.prototype
+  ) {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, copyValue(item)]),
+    );
+  }
+  return value;
+}
+
+function copyState(state: ActivityLogState): ActivityLogState {
+  return copyValue(state) as ActivityLogState;
+}
+
+/** An activity entry is immutable after creation. */
+export class ActivityLogEntry {
+  private constructor(private readonly state: ActivityLogState) {}
+
+  static create(state: ActivityLogState): ActivityLogEntry {
+    return new ActivityLogEntry(copyState(state));
+  }
+
+  static reconstitute(state: ActivityLogState): ActivityLogEntry {
+    return new ActivityLogEntry(copyState(state));
+  }
+
+  snapshot(): Readonly<ActivityLogState> {
+    return copyState(this.state);
+  }
+}
+
+export interface ActivityLogView {
   id: string;
   kind: ActivityKind;
   type: string;
@@ -50,4 +86,13 @@ export interface ActivityLogEntry {
   target?: ActivityTarget;
   scope?: ActivityScope;
   data?: unknown;
+}
+
+export function toActivityLogView(entry: ActivityLogEntry): ActivityLogView {
+  const state = entry.snapshot();
+  return {
+    ...state,
+    occurredAt: new Date(state.occurredAt).toISOString(),
+    receivedAt: new Date(state.receivedAt).toISOString(),
+  };
 }

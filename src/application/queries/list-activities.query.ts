@@ -2,7 +2,10 @@ import { Inject } from '@nestjs/common';
 import { QueryHandler, type IQueryHandler } from '@nestjs/cqrs';
 import type { Page } from '@lib-infrastructure/pagination';
 import { ACTIVITY_LOG_REPOSITORY } from '../../bootstrap/tokens';
-import type { ActivityLogEntry } from '../../domain/models/activity-log';
+import {
+  toActivityLogView,
+  type ActivityLogView,
+} from '../../domain/models/activity-log';
 import type {
   ActivityListFilter,
   ActivityLogRepositoryPort,
@@ -13,15 +16,17 @@ export class ListActivitiesQuery {
 }
 
 @QueryHandler(ListActivitiesQuery)
-export class ListActivitiesHandler
-  implements IQueryHandler<ListActivitiesQuery, Page<ActivityLogEntry>>
-{
+export class ListActivitiesHandler implements IQueryHandler<
+  ListActivitiesQuery,
+  Page<ActivityLogView>
+> {
   constructor(
     @Inject(ACTIVITY_LOG_REPOSITORY)
     private readonly repository: ActivityLogRepositoryPort,
   ) {}
 
-  async execute(query: ListActivitiesQuery): Promise<Page<ActivityLogEntry>> {
-    return this.repository.list(query.filter);
+  async execute(query: ListActivitiesQuery): Promise<Page<ActivityLogView>> {
+    const page = await this.repository.list(query.filter);
+    return { ...page, items: page.items.map(toActivityLogView) };
   }
 }

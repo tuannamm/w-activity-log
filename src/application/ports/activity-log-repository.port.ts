@@ -2,7 +2,6 @@ import type { Page, PageRequest } from '@lib-infrastructure/pagination';
 import type {
   ActivityKind,
   ActivityLogEntry,
-  ActivityLogRecord,
 } from '../../domain/models/activity-log';
 
 export interface ActivityListFilter extends PageRequest {
@@ -18,7 +17,7 @@ export interface ActivityListFilter extends PageRequest {
 }
 
 export interface ActivityLogRepositoryPort {
-  /** Inserts record if _id is absent; returns true if inserted, false if duplicate. */
-  insertIfAbsent(record: ActivityLogRecord): Promise<boolean>;
+  /** Inserts an entry once per identity; returns false for a duplicate. */
+  insertIfAbsent(record: ActivityLogEntry): Promise<boolean>;
   list(filter: ActivityListFilter): Promise<Page<ActivityLogEntry>>;
 }

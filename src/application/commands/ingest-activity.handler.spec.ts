@@ -41,13 +41,13 @@ describe('IngestActivityHandler', () => {
     expect(users.findById).toHaveBeenCalledWith('kc-42');
     expect(repo.insertIfAbsent).toHaveBeenCalledTimes(1);
     const saved = repo.insertIfAbsent.mock.calls[0][0];
-    expect(saved.actor).toEqual({
+    expect(saved.snapshot().actor).toEqual({
       type: 'user',
       id: 'kc-42',
       label: 'Jane Doe',
       username: 'jane',
     });
-    expect(saved.kind).toBe('defined');
+    expect(saved.snapshot().kind).toBe('defined');
   });
 
   it('sets label and username to null when user is missing in users collection', async () => {
@@ -63,7 +63,7 @@ describe('IngestActivityHandler', () => {
     await handler.execute(new IngestActivityCommand(makeEvent()));
 
     const saved = repo.insertIfAbsent.mock.calls[0][0];
-    expect(saved.actor).toEqual({
+    expect(saved.snapshot().actor).toEqual({
       type: 'user',
       id: 'kc-42',
       label: null,
@@ -89,7 +89,7 @@ describe('IngestActivityHandler', () => {
 
     expect(users.findById).not.toHaveBeenCalled();
     const saved = repo.insertIfAbsent.mock.calls[0][0];
-    expect(saved.actor).toEqual({
+    expect(saved.snapshot().actor).toEqual({
       type: 'system',
       id: 'w-scheduler',
       label: 'w-scheduler',

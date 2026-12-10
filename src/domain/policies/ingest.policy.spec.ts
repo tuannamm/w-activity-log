@@ -13,7 +13,12 @@ describe('buildActivityLogRecord', () => {
     correlationId: 'corr-1',
     causationId: '22222222-2222-4222-8222-222222222222',
     actor: { type: 'user', id: 'kc-user-1' },
-    data: { taskId: 't-1', taskTitle: 'Ship AL3', projectId: 'p-1', projectName: 'Core' },
+    data: {
+      taskId: 't-1',
+      taskTitle: 'Ship AL3',
+      projectId: 'p-1',
+      projectName: 'Core',
+    },
     ...overrides,
   });
 
@@ -26,12 +31,17 @@ describe('buildActivityLogRecord', () => {
     });
     const record = buildActivityLogRecord(
       event,
-      { type: 'user', id: 'kc-user-1', label: 'Alice Nguyen', username: 'alice' },
+      {
+        type: 'user',
+        id: 'kc-user-1',
+        label: 'Alice Nguyen',
+        username: 'alice',
+      },
       receivedAt,
     );
 
-    expect(record).toEqual({
-      _id: event.id,
+    expect(record.snapshot()).toEqual({
+      id: event.id,
       kind: 'defined',
       type: 'task',
       action: 'completed',
@@ -50,7 +60,7 @@ describe('buildActivityLogRecord', () => {
       target: { type: 'task', id: 't-1', label: 'Ship AL3' },
       scope: { projectId: 'p-1', label: 'Core' },
     });
-    expect(Object.hasOwn(record, 'data')).toBe(false);
+    expect(Object.hasOwn(record.snapshot(), 'data')).toBe(false);
   });
 
   it('omits scope on defined record when activity.scope is absent', () => {
@@ -65,10 +75,14 @@ describe('buildActivityLogRecord', () => {
       receivedAt,
     );
 
-    expect(record.kind).toBe('defined');
-    expect(record.target).toEqual({ type: 'task', id: 't-1', label: 'Global task' });
-    expect(Object.hasOwn(record, 'scope')).toBe(false);
-    expect(Object.hasOwn(record, 'data')).toBe(false);
+    expect(record.snapshot().kind).toBe('defined');
+    expect(record.snapshot().target).toEqual({
+      type: 'task',
+      id: 't-1',
+      label: 'Global task',
+    });
+    expect(Object.hasOwn(record.snapshot(), 'scope')).toBe(false);
+    expect(Object.hasOwn(record.snapshot(), 'data')).toBe(false);
   });
 
   it('builds an undefined record with raw data when activity block is omitted', () => {
@@ -79,11 +93,11 @@ describe('buildActivityLogRecord', () => {
       receivedAt,
     );
 
-    expect(record.kind).toBe('undefined');
-    expect(record.data).toEqual(event.data);
-    expect(Object.hasOwn(record, 'target')).toBe(false);
-    expect(Object.hasOwn(record, 'scope')).toBe(false);
-    expect(Object.hasOwn(record, 'causationId')).toBe(false);
+    expect(record.snapshot().kind).toBe('undefined');
+    expect(record.snapshot().data).toEqual(event.data);
+    expect(Object.hasOwn(record.snapshot(), 'target')).toBe(false);
+    expect(Object.hasOwn(record.snapshot(), 'scope')).toBe(false);
+    expect(Object.hasOwn(record.snapshot(), 'causationId')).toBe(false);
   });
 
   it('falls back to kind=undefined with raw data when activity block is invalid (never loses event)', () => {
@@ -105,10 +119,10 @@ describe('buildActivityLogRecord', () => {
         { type: 'system', id: 'w-test', label: 'w-test' },
         receivedAt,
       );
-      expect(record.kind).toBe('undefined');
-      expect(record.data).toEqual(event.data);
-      expect(Object.hasOwn(record, 'target')).toBe(false);
-      expect(Object.hasOwn(record, 'scope')).toBe(false);
+      expect(record.snapshot().kind).toBe('undefined');
+      expect(record.snapshot().data).toEqual(event.data);
+      expect(Object.hasOwn(record.snapshot(), 'target')).toBe(false);
+      expect(Object.hasOwn(record.snapshot(), 'scope')).toBe(false);
     }
   });
 });

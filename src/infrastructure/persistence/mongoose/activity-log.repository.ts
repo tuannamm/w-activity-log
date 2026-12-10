@@ -1,4 +1,3 @@
-import type { Connection, Model } from 'mongoose';
 import { paginate } from '@lib-infrastructure/database';
 import { PaginationError, type Page } from '@lib-infrastructure/pagination';
 import { ApplicationError } from '../../../application/errors/application-error';
@@ -7,11 +6,12 @@ import type {
   ActivityLogRepositoryPort,
 } from '../../../application/ports/activity-log-repository.port';
 import { activityListSpec } from '../../../bootstrap/list-specs';
-import type {
-  ActivityLogEntry,
-  ActivityLogRecord,
-} from '../../../domain/models/activity-log';
-import { createActivityLogSchema } from './activity-log.schema';
+import type { ActivityLogEntry } from '../../../domain/models/activity-log';
+import {
+  ActivityLogStorage,
+  type ActivityLogPersistenceEntity,
+} from './activity-log-persistence.entity';
+import { toDomain, toPersistence } from './activity-log.mapper';
 
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -35,81 +35,17 @@ function parseBoundaryDate(value: string, endOfDay: boolean): Date {
   return parsed;
 }
 
-function toIso(value: Date | string): string {
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
-}
-
-function toActivityLogEntry(doc: ActivityLogRecord): ActivityLogEntry {
-  return {
-    id: doc._id,
-    kind: doc.kind,
-    type: doc.type,
-    action: doc.action,
-    version: doc.version,
-    source: doc.source,
-    occurredAt: toIso(doc.occurredAt),
-    receivedAt: toIso(doc.receivedAt),
-    correlationId: doc.correlationId,
-    ...(doc.causationId !== undefined ? { causationId: doc.causationId } : {}),
-    actor: doc.actor,
-    ...(doc.target !== undefined ? { target: doc.target } : {}),
-    ...(doc.scope !== undefined ? { scope: doc.scope } : {}),
-    ...(doc.kind === 'undefined' && Object.hasOwn(doc, 'data')
-      ? { data: doc.data }
-      : {}),
-  };
-}
-
 export class MongoActivityLogRepository implements ActivityLogRepositoryPort {
-  private readonly model: Model<ActivityLogRecord>;
+  constructor(private readonly storage: ActivityLogStorage) {}
 
-  constructor(
-    connection: Connection,
-    collectionName: string,
-  ) {
-    const modelName = `ActivityLog_${collectionName}`;
-    this.model =
-      (connection.models[modelName] as Model<ActivityLogRecord> | undefined) ??
-      connection.model<ActivityLogRecord>(
-        modelName,
-        createActivityLogSchema(collectionName),
-        collectionName,
-      );
+  private get model() {
+    return this.storage.getModel();
   }
 
-  async ensureIndexes(): Promise<void> {
-    const collection = this.model.collection;
-    await Promise.all([
-      collection.createIndex(
-        { occurredAt: -1, _id: -1 },
-        { name: 'activity_occurred_at_desc' },
-      ),
-      collection.createIndex(
-        { 'scope.projectId': 1, occurredAt: -1, _id: -1 },
-        { name: 'activity_scope_project_occurred_at_desc' },
-      ),
-      collection.createIndex(
-        { 'actor.id': 1, occurredAt: -1, _id: -1 },
-        { name: 'activity_actor_id_occurred_at_desc' },
-      ),
-      collection.createIndex(
-        { 'target.type': 1, 'target.id': 1, occurredAt: -1, _id: -1 },
-        { name: 'activity_target_occurred_at_desc' },
-      ),
-      collection.createIndex(
-        { type: 1, action: 1, occurredAt: -1, _id: -1 },
-        { name: 'activity_type_action_occurred_at_desc' },
-      ),
-      collection.createIndex(
-        { kind: 1, occurredAt: -1, _id: -1 },
-        { name: 'activity_kind_occurred_at_desc' },
-      ),
-    ]);
-  }
-
-  async insertIfAbsent(record: ActivityLogRecord): Promise<boolean> {
+  async insertIfAbsent(record: ActivityLogEntry): Promise<boolean> {
+    // The unique MongoDB identity enforces idempotent ingestion atomically.
     try {
-      await this.model.collection.insertOne(record as any);
+      await this.model.collection.insertOne(toPersistence(record) as any);
       return true;
     } catch (error) {
       if (isDuplicateKeyError(error)) {
@@ -157,7 +93,9 @@ export class MongoActivityLogRepository implements ActivityLogRepositoryPort {
     }
 
     const fromDate =
-      filter.from !== undefined ? parseBoundaryDate(filter.from, false) : undefined;
+      filter.from !== undefined
+        ? parseBoundaryDate(filter.from, false)
+        : undefined;
     const toDate =
       filter.to !== undefined ? parseBoundaryDate(filter.to, true) : undefined;
     if (fromDate && toDate && fromDate.getTime() > toDate.getTime()) {
@@ -173,17 +111,20 @@ export class MongoActivityLogRepository implements ActivityLogRepositoryPort {
       };
     }
 
-    return paginate<ActivityLogEntry, ActivityLogRecord>(this.model, {
-      spec: activityListSpec,
-      request: {
-        sort: filter.sort,
-        order: filter.order,
-        limit: filter.limit,
-        cursor: filter.cursor,
-        anchor: filter.anchor,
+    return paginate<ActivityLogEntry, ActivityLogPersistenceEntity>(
+      this.model,
+      {
+        spec: activityListSpec,
+        request: {
+          sort: filter.sort,
+          order: filter.order,
+          limit: filter.limit,
+          cursor: filter.cursor,
+          anchor: filter.anchor,
+        },
+        filter: mongoFilter,
+        map: toDomain,
       },
-      filter: mongoFilter,
-      map: toActivityLogEntry,
-    });
+    );
   }
 }

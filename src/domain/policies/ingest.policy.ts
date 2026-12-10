@@ -1,20 +1,17 @@
 import { isValidActivityBlock } from '@lib-infrastructure/core';
 import type { RmqEvent } from '@lib-infrastructure/rabbitmq';
-import type {
-  ActivityActor,
-  ActivityLogRecord,
-} from '../models/activity-log';
+import { ActivityLogEntry, type ActivityActor } from '../models/activity-log';
 
 export function buildActivityLogRecord(
   event: RmqEvent,
   actor: ActivityActor,
   receivedAt: Date = new Date(),
-): ActivityLogRecord {
+): ActivityLogEntry {
   const hasValidActivity =
     event.activity !== undefined && isValidActivityBlock(event.activity);
 
   const base = {
-    _id: event.id,
+    id: event.id,
     type: event.type,
     action: event.action,
     version: typeof event.version === 'number' ? event.version : 1,
@@ -30,7 +27,7 @@ export function buildActivityLogRecord(
 
   if (hasValidActivity) {
     const activity = event.activity!;
-    return {
+    return ActivityLogEntry.create({
       ...base,
       kind: 'defined',
       target: {
@@ -46,12 +43,12 @@ export function buildActivityLogRecord(
             },
           }
         : {}),
-    };
+    });
   }
 
-  return {
+  return ActivityLogEntry.create({
     ...base,
     kind: 'undefined',
     data: event.data,
-  };
+  });
 }
