@@ -32,6 +32,10 @@ export interface ActivityLogState {
   actor: ActivityActor;
   target?: ActivityTarget;
   scope?: ActivityScope;
+  detail?: {
+    key: string;
+    params: Record<string, string | number | boolean | null>;
+  };
   data?: unknown;
 }
 
@@ -85,6 +89,10 @@ export interface ActivityLogView {
   actor: ActivityActor;
   target?: ActivityTarget;
   scope?: ActivityScope;
+  detail?: {
+    key: string;
+    params: Record<string, string | number | boolean | null>;
+  };
   data?: unknown;
 }
 

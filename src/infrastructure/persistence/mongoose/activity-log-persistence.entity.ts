@@ -53,6 +53,10 @@ export class ActivityLogPersistenceEntity {
   @Field({ type: Schema.Types.Mixed, required: true }) actor!: ActivityActor;
   @Field({ type: Schema.Types.Mixed }) target?: ActivityTarget;
   @Field({ type: Schema.Types.Mixed }) scope?: ActivityScope;
+  @Field({ type: Schema.Types.Mixed }) detail?: {
+    key: string;
+    params: Record<string, string | number | boolean | null>;
+  };
   @Field({ type: Schema.Types.Mixed }) data?: unknown;
 }
 

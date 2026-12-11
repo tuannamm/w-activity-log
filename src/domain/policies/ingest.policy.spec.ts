@@ -27,6 +27,10 @@ describe('buildActivityLogRecord', () => {
       activity: {
         target: { type: 'task', id: 't-1', label: 'Ship AL3' },
         scope: { projectId: 'p-1', label: 'Core' },
+        detail: {
+          key: 'task.completed',
+          params: { name: 'Ship AL3', minutes: 60 },
+        },
       },
     });
     const record = buildActivityLogRecord(
@@ -59,6 +63,10 @@ describe('buildActivityLogRecord', () => {
       },
       target: { type: 'task', id: 't-1', label: 'Ship AL3' },
       scope: { projectId: 'p-1', label: 'Core' },
+      detail: {
+        key: 'task.completed',
+        params: { name: 'Ship AL3', minutes: 60 },
+      },
     });
     expect(Object.hasOwn(record.snapshot(), 'data')).toBe(false);
   });

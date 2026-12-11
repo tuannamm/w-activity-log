@@ -35,6 +35,7 @@ export function buildActivityLogRecord(
         id: activity.target.id,
         label: activity.target.label,
       },
+      ...(activity.detail !== undefined ? { detail: activity.detail } : {}),
       ...(activity.scope !== undefined
         ? {
             scope: {
