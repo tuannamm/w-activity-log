@@ -233,19 +233,9 @@ describe('w-activity-log integration (real Mongo rs0 + RabbitMQ)', () => {
     expect(await fallback.findOne({ _id: writeId as any })).toBeNull();
   });
 
-  it('creates all 6 plan indexes and does not auto-bind @AnyEvent queue', async () => {
+  it('creates no indexes at startup and does not auto-bind @AnyEvent queue', async () => {
     const indexes = await activities.indexes();
-    const indexKeys = indexes.map((idx) => idx.key);
-    expect(indexKeys).toEqual(
-      expect.arrayContaining([
-        { occurredAt: -1, _id: -1 },
-        { 'scope.projectId': 1, occurredAt: -1, _id: -1 },
-        { 'actor.id': 1, occurredAt: -1, _id: -1 },
-        { 'target.type': 1, 'target.id': 1, occurredAt: -1, _id: -1 },
-        { type: 1, action: 1, occurredAt: -1, _id: -1 },
-        { kind: 1, occurredAt: -1, _id: -1 },
-      ]),
-    );
+    expect(indexes.map((idx) => idx.name)).toEqual(['_id_']);
 
     await expect(
       rabbit.publishEvent(

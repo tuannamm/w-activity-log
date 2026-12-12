@@ -89,7 +89,6 @@ export class AppModule {
           inject: [ActivityLogStorage],
           useFactory: async (storage: ActivityLogStorage) => {
             await storage.onModuleInit();
-            await storage.ensureIndexes();
             return new MongoActivityLogRepository(storage);
           },
         },
